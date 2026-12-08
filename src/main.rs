@@ -236,6 +236,15 @@ enum Command {
         action: DefaultHostAction,
     },
 
+    /// List the consoles the default-terminal handoff received, newest last.
+    /// With an id, show that one and its saved output.
+    History {
+        id: Option<String>,
+        /// How many to list.
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+
     /// Internal: run the session server in this process.
     #[command(hide = true)]
     Server {
@@ -392,6 +401,7 @@ fn run() -> Result<()> {
                 server::ExitPolicy { keep_failed },
             )
         }
+        Command::History { id, limit } => cmd_history(id.as_deref(), limit),
         Command::ComServer { .. } => wmux::handoff::com_server_main(),
         Command::ConsoleHost {
             cols,
@@ -451,6 +461,76 @@ fn cmd_new(
         return Ok(());
     }
     finish_attach(&name, client::attach(&name)?)
+}
+
+/// tono-console: the run history.
+fn cmd_history(id: Option<&str>, limit: usize) -> Result<()> {
+    use wmux::history;
+    let entries = history::read();
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let leaf = |v: &serde_json::Value| {
+        std::path::Path::new(v.as_str().unwrap_or(""))
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    if let Some(id) = id {
+        let Some(entry) = entries.iter().find(|e| e.id == id) else {
+            bail!("no console {id:?} in the history");
+        };
+        println!("{}", serde_json::to_string_pretty(&entry.start)?);
+        if let Some(end) = &entry.end {
+            println!("{}", serde_json::to_string_pretty(end)?);
+            if let Some(path) = end["output_file"].as_str() {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        println!("---- output ----");
+                        use std::io::Write;
+                        std::io::stdout().write_all(&bytes)?;
+                        println!();
+                    }
+                    Err(e) => println!("(output file {path}: {e})"),
+                }
+            }
+        } else {
+            println!("(still running, or ended without a record: logoff or a crash)");
+        }
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("no consoles recorded");
+        return Ok(());
+    }
+    let skip = entries.len().saturating_sub(limit);
+    println!("ID\tSTARTED\tDECISION\tEXIT\tMS\tPROGRAM\tPARENT\tCOMMAND");
+    for e in &entries[skip..] {
+        let (exit, ms) = match &e.end {
+            Some(end) => (
+                end["exit_code"]
+                    .as_i64()
+                    .map_or("?".to_string(), |c| c.to_string()),
+                end["duration_ms"].to_string(),
+            ),
+            None if e.start["decision"] == "shown" => ("-".into(), "-".into()),
+            None => ("running".into(), "-".into()),
+        };
+        let mut command = text(&e.start["command_line"]);
+        if command.chars().count() > 80 {
+            command = command.chars().take(77).collect::<String>() + "...";
+        }
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            e.id,
+            text(&e.start["at"]).get(0..19).unwrap_or(""),
+            text(&e.start["decision"]),
+            exit,
+            ms,
+            leaf(&e.start["image"]),
+            leaf(&e.start["parent_image"]),
+            command
+        );
+    }
+    Ok(())
 }
 
 fn cmd_ls() -> Result<()> {

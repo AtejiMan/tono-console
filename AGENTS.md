@@ -27,4 +27,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --lib --bins
 cargo test --test e2e -- --test-threads=2
 cargo build --release
+# side-effect scenarios on the live computer (enables, then always restores):
+pwsh -File tests/scenarios.ps1
 ```
+
+Rule in force: a console whose parent is Explorer is shown as before; every other handed-off
+console is hidden and recorded (`tono-console history`). Results and remaining risks: [docs/plan.md](docs/plan.md).

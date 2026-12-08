@@ -275,18 +275,25 @@ struct Handoff {
     client: OwnedHandle,
     image: String,
     title: String,
+    origin: crate::origin::Origin,
+    /// History id, and the session name with its pipe already claimed, so a
+    /// name that cannot be had is found before the handoff is accepted.
+    id: String,
+    name: String,
+    listener: crate::pipe::PipeListener,
 }
 
 enum Received {
-    Session(Handoff),
+    Session(Box<Handoff>),
     Relayed,
 }
 
 static RECEIVED: Mutex<Option<mpsc::Sender<Received>>> = Mutex::new(None);
 
-fn deliver(received: Received) {
-    if let Some(tx) = RECEIVED.lock().unwrap().as_ref() {
-        let _ = tx.send(received);
+fn deliver(received: Received) -> bool {
+    match RECEIVED.lock().unwrap().as_ref() {
+        Some(tx) => tx.send(received).is_ok(),
+        None => false,
     }
 }
 
@@ -353,6 +360,35 @@ unsafe fn receive(
         return Ok(hr);
     }
 
+    // tono-console: a console the owner opened from the desktop is shown
+    // exactly as before (the previous default terminal, or a console window
+    // when that was the console host). Everything else is hidden.
+    let origin = crate::origin::of_pid(GetProcessId(client));
+    if crate::origin::opened_by_owner(&origin) {
+        let id = crate::history::new_id(origin.pid);
+        crate::history::append(&crate::history::start_event(
+            &id,
+            "",
+            &origin,
+            "shown",
+            "opened from Explorer",
+        ));
+        let hr = relay(
+            input,
+            output,
+            signal,
+            reference,
+            server,
+            client,
+            startup_info,
+        );
+        server::log(&format!("shown {image:?}: 0x{:08x}", hr as u32));
+        deliver(Received::Relayed);
+        return Ok(hr);
+    }
+
+    let (name, listener) = claim_name(&session_name(&image, origin.pid))?;
+
     // Two anonymous pipes rather than one duplex pipe: each direction is its
     // own file object, so a blocking read never serialises behind a write.
     let (their_input, our_input) = anonymous_pipe().context("input pipe")?;
@@ -374,13 +410,23 @@ unsafe fn receive(
         client: duplicate(client).context("client process handle")?,
         image,
         title,
+        id: crate::history::new_id(origin.pid),
+        name,
+        listener,
+        origin,
     };
 
+    // Accept only once the server thread has the session: if it already gave
+    // up waiting, decline so Windows shows a console window instead of
+    // handing the program to nobody.
+    if !deliver(Received::Session(Box::new(handoff))) {
+        server::log("no server thread is waiting; declining the handoff");
+        return Ok(E_FAIL);
+    }
     // Ownership of OpenConsole's ends passes to COM, which duplicates them
     // into OpenConsole and closes ours.
     *input = their_input.into_raw_handle() as HANDLE;
     *output = their_output.into_raw_handle() as HANDLE;
-    deliver(Received::Session(handoff));
     Ok(S_OK)
 }
 
@@ -556,6 +602,9 @@ impl PtyControl for HandedOffPty {
     }
 
     fn kill(&mut self) {
+        // tono-console: the console stays open while any program in it runs,
+        // so ending only the first one would leave its children holding it.
+        crate::origin::kill_descendants(unsafe { GetProcessId(raw(&self.client)) });
         // The client handle OpenConsole passes is for waiting on the program,
         // not for ending it, so reopen it with the right to terminate. Holding
         // the original handle keeps the pid from being reused meanwhile.
@@ -616,7 +665,7 @@ pub fn com_server_main() -> Result<()> {
         CoRevokeClassObject(cookie);
     }
     match received {
-        Ok(Received::Session(handoff)) => host(handoff),
+        Ok(Received::Session(handoff)) => host(*handoff),
         Ok(Received::Relayed) => {
             std::thread::sleep(RELAY_REPLY_GRACE);
             Ok(())
@@ -626,10 +675,14 @@ pub fn com_server_main() -> Result<()> {
 }
 
 /// Becomes the session server for a handed-off program.
+///
+/// tono-console: the session lasts as long as the console, not as long as the
+/// first program. The reference handle is let go at once, as Windows Terminal
+/// does, so OpenConsole closes the console when its last program leaves; a
+/// batch file that exits while the program it started keeps running no longer
+/// takes that program down. The output pipe closing marks the end.
 fn host(handoff: Handoff) -> Result<()> {
-    let pid = unsafe { GetProcessId(raw(&handoff.client)) };
-    let base = session_name(&handoff.image, pid);
-    let (name, listener) = claim_name(&base)?;
+    let name = handoff.name.clone();
     server::log(&format!("hosting {:?} as session {name}", handoff.image));
 
     let shown = if handoff.title.is_empty() {
@@ -639,10 +692,19 @@ fn host(handoff: Handoff) -> Result<()> {
     };
     let command = format!("{COMMAND_PREFIX} {shown}");
 
+    let id = handoff.id.clone();
+    crate::history::prune();
+    crate::history::append(&crate::history::start_event(
+        &id,
+        &name,
+        &handoff.origin,
+        "hidden",
+        "not opened from Explorer",
+    ));
+    let output = crate::history::Output::create(&id);
+
     let signal = Arc::new(Mutex::new(Some(std::fs::File::from(handoff.signal))));
     let client_wait = duplicate(raw(&handoff.client))?;
-    let reference = handoff.reference;
-    let closing_signal = signal.clone();
     let wait = move || -> i32 {
         let mut code = 0u32;
         unsafe {
@@ -651,10 +713,6 @@ fn host(handoff: Handoff) -> Result<()> {
                 code = u32::MAX;
             }
         }
-        // Letting go of the console is what makes OpenConsole flush its last
-        // output and close the pipe, so the final screen reaches the model.
-        drop(reference);
-        closing_signal.lock().unwrap().take();
         code as i32
     };
 
@@ -663,7 +721,7 @@ fn host(handoff: Handoff) -> Result<()> {
     }
 
     server::run_foreign(
-        listener,
+        handoff.listener,
         ForeignPty {
             reader: Box::new(std::fs::File::from(handoff.output)),
             writer: Box::new(std::fs::File::from(handoff.input)),
@@ -672,11 +730,13 @@ fn host(handoff: Handoff) -> Result<()> {
                 client: handoff.client,
             }),
             wait: Box::new(wait),
+            release: Some(handoff.reference),
+            record: Some(server::Record { id, output }),
         },
         HANDOFF_SIZE.0,
         HANDOFF_SIZE.1,
         command,
-        ExitPolicy { keep_failed: true },
+        ExitPolicy { keep_failed: false },
     )
 }
 

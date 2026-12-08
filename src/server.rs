@@ -373,7 +373,23 @@ pub(crate) struct ForeignPty {
     pub control: Box<dyn PtyControl>,
     /// Blocks until the program ends and returns its exit code.
     pub wait: Box<dyn FnOnce() -> i32 + Send>,
+    /// tono-console: the handle that keeps the console alive, let go once the
+    /// output is being read, so the console closes with its last program.
+    pub release: Option<std::os::windows::io::OwnedHandle>,
+    /// tono-console: where the run is recorded.
+    pub record: Option<Record>,
 }
+
+/// tono-console: the history entry and output file of a hidden console.
+pub(crate) struct Record {
+    pub id: String,
+    pub output: crate::history::Output,
+}
+
+/// tono-console: after the console closes, how long to wait for the first
+/// program's exit code. A program can leave its console (`FreeConsole`) and
+/// keep running; its code is then recorded as unknown.
+const EXIT_CODE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Hosts a pseudoconsole that was created elsewhere: the default-terminal
 /// handoff, where OpenConsole owns the console and wmux gets its pipes.
@@ -403,9 +419,48 @@ pub(crate) fn run_foreign(
         command,
         policy,
     );
-    let pump = spawn_pty_pump(sess.clone(), pty.reader);
+    let started = std::time::Instant::now();
+    let (record_id, tee) = match pty.record {
+        Some(r) => (Some(r.id), Some(Arc::new(Mutex::new(r.output)))),
+        None => (None, None),
+    };
+    let pump = spawn_pty_pump(sess.clone(), pty.reader, tee.clone());
     let reaper = sess.clone();
     let wait = pty.wait;
+    if let Some(record_id) = record_id {
+        // tono-console: the console, not the first program, decides the end.
+        drop(pty.release);
+        let (code_tx, code_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let code = wait();
+            log(&format!("handed-off program exited with code {code}"));
+            let _ = code_tx.send(code);
+        });
+        std::thread::spawn(move || {
+            let _ = pump.join();
+            let code = code_rx.recv_timeout(EXIT_CODE_WAIT).ok();
+            log(&format!("console closed; first program's code {code:?}"));
+            let (total, saved, path) = match &tee {
+                Some(t) => {
+                    let t = t.lock().unwrap();
+                    (t.total, t.saved, t.path().map(|p| p.display().to_string()))
+                }
+                None => (0, 0, None),
+            };
+            crate::history::append(&serde_json::json!({
+                "event": "end",
+                "id": record_id,
+                "at": crate::history::now(),
+                "exit_code": code,
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "output_bytes": total,
+                "output_saved": saved,
+                "output_file": path,
+            }));
+            reaper.finish(code.unwrap_or(-1));
+        });
+        return serve(listener, sess);
+    }
     std::thread::spawn(move || {
         let code = wait();
         log(&format!("handed-off program exited with code {code}"));
@@ -416,6 +471,7 @@ pub(crate) fn run_foreign(
         while !pump.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        drop(pty.release);
         reaper.finish(code);
     });
     serve(listener, sess)
@@ -513,7 +569,7 @@ fn start_pty(
         policy,
     );
 
-    spawn_pty_pump(sess.clone(), reader);
+    spawn_pty_pump(sess.clone(), reader, None);
     spawn_child_reaper(sess.clone(), child);
     Ok(sess)
 }
@@ -551,6 +607,7 @@ fn start_legacy(
 fn spawn_pty_pump(
     sess: Arc<Session>,
     mut reader: Box<dyn Read + Send>,
+    tee: Option<Arc<Mutex<crate::history::Output>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let Backend::Pty(pty) = &sess.backend else {
@@ -565,6 +622,9 @@ fn spawn_pty_pump(
                     // Update the model first so a client attaching right now
                     // cannot observe a screen that is behind the live stream.
                     pty.parser.lock().unwrap().process(chunk);
+                    if let Some(tee) = &tee {
+                        tee.lock().unwrap().write(chunk);
+                    }
                     sess.broadcast(&ServerMsg::Output(chunk.to_vec()));
                 }
                 Err(e) => {

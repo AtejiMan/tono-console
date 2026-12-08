@@ -23,19 +23,21 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use windows_sys::core::{GUID, PWSTR};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
+};
 use windows_sys::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     RRF_RT_REG_SZ,
 };
 
 use crate::handoff::{
-    guid_eq, guid_string, parse_guid, LET_WINDOWS_DECIDE, OPENCONSOLE_CLSID,
-    PREVIEW_OPENCONSOLE_CLSID, WMUX_TERMINAL_CLSID,
+    guid_eq, guid_string, parse_guid, OPENCONSOLE_CLSID, PREVIEW_OPENCONSOLE_CLSID,
+    WMUX_TERMINAL_CLSID,
 };
 
 const STARTUP_KEY: &str = r"Console\%%Startup";
@@ -311,12 +313,12 @@ pub fn enable(visible: bool) -> Result<()> {
     };
     let wmux = stable_wmux_exe()?;
 
-    // Save what was there, unless that is wmux already: enabling twice must
-    // not make wmux its own "previous" terminal.
-    if !is_enabled() {
-        let zero = guid_string(&LET_WINDOWS_DECIDE);
-        let console = get_string(STARTUP_KEY, Some(CONSOLE_VALUE)).unwrap_or(zero.clone());
-        let terminal = get_string(STARTUP_KEY, Some(TERMINAL_VALUE)).unwrap_or(zero);
+    // Save what was there, unless that is ours already: enabling twice must
+    // not make tono-console its own "previous" terminal. tono-console: an
+    // absent value is saved as an empty string, and restored as absent.
+    if !is_enabled() && get_string(STATE_KEY, Some(PREVIOUS_TERMINAL)).is_none() {
+        let console = get_string(STARTUP_KEY, Some(CONSOLE_VALUE)).unwrap_or_default();
+        let terminal = get_string(STARTUP_KEY, Some(TERMINAL_VALUE)).unwrap_or_default();
         set_string(STATE_KEY, Some(PREVIOUS_CONSOLE), &console)?;
         set_string(STATE_KEY, Some(PREVIOUS_TERMINAL), &terminal)?;
     }
@@ -330,17 +332,21 @@ pub fn enable(visible: bool) -> Result<()> {
         &format!("\"{}\" com-server", wmux.display()),
     )?;
 
-    // Last, so a failure above leaves Windows' default untouched.
+    // Last, so a failure above leaves Windows' default untouched. If the
+    // second write fails, the first is undone, so no half pair is left.
     set_string(
         STARTUP_KEY,
         Some(CONSOLE_VALUE),
         &guid_string(&package.console),
     )?;
-    set_string(
+    if let Err(e) = set_string(
         STARTUP_KEY,
         Some(TERMINAL_VALUE),
         &guid_string(&WMUX_TERMINAL_CLSID),
-    )?;
+    ) {
+        let _ = disable_quietly();
+        return Err(e);
+    }
 
     println!(
         "wmux is now the default terminal{}.",
@@ -362,17 +368,56 @@ pub fn enable(visible: bool) -> Result<()> {
 }
 
 pub fn disable() -> Result<()> {
-    let zero = guid_string(&LET_WINDOWS_DECIDE);
-    if is_enabled() {
-        let console = get_string(STATE_KEY, Some(PREVIOUS_CONSOLE)).unwrap_or(zero.clone());
-        let terminal = get_string(STATE_KEY, Some(PREVIOUS_TERMINAL)).unwrap_or(zero);
-        set_string(STARTUP_KEY, Some(CONSOLE_VALUE), &console)?;
-        set_string(STARTUP_KEY, Some(TERMINAL_VALUE), &terminal)?;
+    disable_quietly()?;
+    println!("tono-console is no longer the default terminal; the previous setting is restored.");
+    Ok(())
+}
+
+/// tono-console: puts back each value that still holds what we wrote, and
+/// leaves alone one somebody has changed since (Settings, Windows Terminal).
+/// Works after a half-finished enable too, since each value is judged alone.
+fn disable_quietly() -> Result<()> {
+    let ours_console = |g: &GUID| TERMINAL_PACKAGES.iter().any(|p| guid_eq(&p.console, g));
+    let previous_console = get_string(STATE_KEY, Some(PREVIOUS_CONSOLE));
+    let previous_terminal = get_string(STATE_KEY, Some(PREVIOUS_TERMINAL));
+    if let Some(previous) = previous_terminal {
+        if get_guid(STARTUP_KEY, TERMINAL_VALUE).is_some_and(|g| guid_eq(&g, &WMUX_TERMINAL_CLSID))
+        {
+            restore_value(TERMINAL_VALUE, &previous)?;
+        }
+    }
+    if let Some(previous) = previous_console {
+        let current = get_guid(STARTUP_KEY, CONSOLE_VALUE);
+        let previous_guid = parse_guid(&previous);
+        let changed_by_us = current.is_some_and(|c| ours_console(&c))
+            && !previous_guid.is_some_and(|p| current.is_some_and(|c| guid_eq(&p, &c)));
+        if changed_by_us {
+            restore_value(CONSOLE_VALUE, &previous)?;
+        }
     }
     delete_tree(&class_key(&WMUX_TERMINAL_CLSID));
     delete_tree(STATE_KEY);
-    println!("wmux is no longer the default terminal; the previous setting is restored.");
+    // The parent key holds nothing else; leave no trace.
+    delete_tree(r"Software\tono-console");
     Ok(())
+}
+
+/// Writes a saved value back; an empty saved value means it was absent.
+fn restore_value(value: &str, saved: &str) -> Result<()> {
+    if saved.is_empty() {
+        let status = unsafe {
+            RegDeleteKeyValueW(
+                HKEY_CURRENT_USER,
+                wide(STARTUP_KEY).as_ptr(),
+                wide(value).as_ptr(),
+            )
+        };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            bail!("could not remove HKCU\\{STARTUP_KEY}\\{value}: error {status}");
+        }
+        return Ok(());
+    }
+    set_string(STARTUP_KEY, Some(value), saved)
 }
 
 pub fn status() -> Result<()> {

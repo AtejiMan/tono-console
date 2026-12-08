@@ -69,11 +69,11 @@ fn main() {
 "#,
     );
 
-    // A missing resource compiler must not break the build for contributors
-    // without the Windows SDK. CI has it, and the release binary is built
-    // there, so a local build simply goes without the metadata.
+    // tono-console: the manifest is not optional. Without
+    // consoleAllocationPolicy=detached the COM server gets a console of its
+    // own, that console is handed off to the COM server, and every console
+    // program on the computer waits forever. Fail the build instead.
     if let Err(error) = resource.compile() {
-        println!("cargo:warning=could not embed the version resource: {error}");
-        println!("cargo:warning=the binary will build, but without version metadata");
+        panic!("could not embed the manifest and version resource: {error}");
     }
 }

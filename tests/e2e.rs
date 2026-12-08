@@ -27,7 +27,7 @@ const ROWS: u16 = 24;
 /// deriving it from the test executable breaks whenever the target layout
 /// changes.
 fn wmux_exe() -> std::path::PathBuf {
-    env!("CARGO_BIN_EXE_wmux").into()
+    env!("CARGO_BIN_EXE_tono-console").into()
 }
 
 /// A server process plus its session name, killed when the test ends.
