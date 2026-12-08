@@ -8,7 +8,7 @@
 use anyhow::{bail, Context, Result};
 
 /// Prefix shared by every wmux pipe, before the SID.
-const PIPE_PREFIX: &str = "wmux";
+const PIPE_PREFIX: &str = "tono-console";
 
 /// Directory that Windows exposes the named pipe filesystem under.
 const PIPE_DIR: &str = r"\\.\pipe\";
@@ -245,7 +245,7 @@ mod tests {
     fn pipe_path_embeds_sid_and_name() {
         assert_eq!(
             pipe_path_for(SID, "build"),
-            format!(r"\\.\pipe\wmux.{SID}.build")
+            format!(r"\\.\pipe\tono-console.{SID}.build")
         );
     }
 

@@ -22,19 +22,22 @@ fn main() {
     }
 
     let mut resource = winresource::WindowsResource::new();
-    resource.set("ProductName", "wmux");
+    resource.set("ProductName", "tono-console");
     resource.set(
         "FileDescription",
-        "Terminal session persistence for Windows",
+        "Keeps background consoles off screen and inspectable",
     );
-    resource.set("CompanyName", "HomeOps");
+    resource.set("CompanyName", "tonodev");
     resource.set(
         "LegalCopyright",
-        "Copyright (c) 2026 HomeOps. MIT licensed.",
+        "Portions Copyright (c) 2026 HomeOps (wmux). MIT licensed.",
     );
-    resource.set("OriginalFilename", "wmux.exe");
-    resource.set("InternalName", "wmux");
-    resource.set("Comments", "https://github.com/HomeOps/wmux");
+    resource.set("OriginalFilename", "tono-console.exe");
+    resource.set("InternalName", "tono-console");
+    resource.set(
+        "Comments",
+        "https://github.com/tonodev/tono-console, based on wmux",
+    );
 
     // Declaring asInvoker states plainly that wmux never wants elevation, and
     // marks it long-path aware so deep session paths behave.

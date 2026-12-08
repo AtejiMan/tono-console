@@ -691,7 +691,7 @@ pub fn log(message: &str) {
     let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
-    let dir = std::path::Path::new(&dir).join("wmux");
+    let dir = std::path::Path::new(&dir).join("tono-console");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -699,7 +699,7 @@ pub fn log(message: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("wmux.log"))
+        .open(dir.join("tono-console.log"))
     {
         let _ = writeln!(f, "[{}] {}", std::process::id(), message);
     }

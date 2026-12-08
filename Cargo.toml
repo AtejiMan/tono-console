@@ -1,13 +1,12 @@
 [package]
-name = "wmux"
-version = "0.6.1"
+name = "tono-console"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
-description = "Terminal session persistence for Windows. Detach a console session, close the window, reattach later."
+description = "Keeps agent and background consoles off the owner's screen; based on wmux 0.6.1 (MIT)"
 license = "MIT"
-repository = "https://github.com/HomeOps/wmux"
-homepage = "https://github.com/HomeOps/wmux"
-readme = "README.md"
+repository = "https://github.com/tonodev/tono-console"
+publish = false
 keywords = ["terminal", "conpty", "tmux", "windows", "session"]
 categories = ["command-line-utilities"]
 
@@ -16,7 +15,7 @@ name = "wmux"
 path = "src/lib.rs"
 
 [[bin]]
-name = "wmux"
+name = "tono-console"
 path = "src/main.rs"
 
 [dependencies]

@@ -49,7 +49,7 @@ use crate::default_host;
 use crate::server::{self, ExitPolicy, ForeignPty, PtyControl};
 
 /// wmux's delegation terminal class.
-pub const WMUX_TERMINAL_CLSID: GUID = GUID::from_u128(0x01A200F4_72F9_7B41_98E3_DEE225A6B2A0);
+pub const WMUX_TERMINAL_CLSID: GUID = GUID::from_u128(0x82FF83CA_DBDD_49F3_8A25_9063AC0B4D06);
 /// The OpenConsole each Windows Terminal package registers as its delegation
 /// console. wmux uses whichever is installed, Preview first.
 pub const PREVIEW_OPENCONSOLE_CLSID: GUID = GUID::from_u128(0x06EC847C_C0A5_46B8_92CB_7C92F6E35CD5);
@@ -453,7 +453,7 @@ unsafe fn relay(
 fn is_wmux(image: &str) -> bool {
     std::path::Path::new(image)
         .file_name()
-        .is_some_and(|f| f.eq_ignore_ascii_case("wmux.exe"))
+        .is_some_and(|f| f.eq_ignore_ascii_case("tono-console.exe"))
 }
 
 fn anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn only_wmux_itself_is_relayed() {
-        let viewer = r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\WMUX.EXE";
+        let viewer = r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\TONO-CONSOLE.EXE";
         let program = r"C:\Windows\System32\cmd.exe";
         assert!(is_wmux(viewer));
         assert!(!is_wmux(program));

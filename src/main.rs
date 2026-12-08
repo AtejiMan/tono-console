@@ -33,7 +33,7 @@ const SERVER_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 #[derive(Parser)]
 #[command(
-    name = "wmux",
+    name = "tono-console",
     version,
     about = "Terminal session persistence for Windows",
     long_about = "Detach a console session, close the window, reattach later.\n\n\

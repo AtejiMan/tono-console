@@ -42,7 +42,7 @@ const STARTUP_KEY: &str = r"Console\%%Startup";
 const CONSOLE_VALUE: &str = "DelegationConsole";
 const TERMINAL_VALUE: &str = "DelegationTerminal";
 
-const STATE_KEY: &str = r"Software\wmux\DefaultHost";
+const STATE_KEY: &str = r"Software\tono-console\DefaultHost";
 const PREVIOUS_CONSOLE: &str = "PreviousConsole";
 const PREVIOUS_TERMINAL: &str = "PreviousTerminal";
 const VISIBLE: &str = "Visible";

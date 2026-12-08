@@ -470,6 +470,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
+name = "tono-console"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "portable-pty",
+ "vt100",
+ "windows-sys 0.59.0",
+ "winresource",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -659,16 +671,4 @@ checksum = "0986a8b1d586b7d3e4fe3d9ea39fb451ae22869dcea4aa109d287a374d866087"
 dependencies = [
  "toml",
  "version_check",
-]
-
-[[package]]
-name = "wmux"
-version = "0.6.1"
-dependencies = [
- "anyhow",
- "clap",
- "portable-pty",
- "vt100",
- "windows-sys 0.59.0",
- "winresource",
 ]
