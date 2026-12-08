@@ -290,6 +290,17 @@ enum Received {
 
 static RECEIVED: Mutex<Option<mpsc::Sender<Received>>> = Mutex::new(None);
 
+/// Handoff calls that have started and not yet returned.
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn deliver(received: Received) -> bool {
     match RECEIVED.lock().unwrap().as_ref() {
         Some(tx) => tx.send(received).is_ok(),
@@ -307,6 +318,9 @@ unsafe extern "system" fn establish_pty_handoff(
     client: HANDLE,
     startup_info: *const TerminalStartupInfo,
 ) -> HRESULT {
+    // tono-console: a server that decides to leave waits for calls in flight.
+    IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _done = InFlight;
     // A panic must not unwind into the RPC runtime.
     let outcome = std::panic::catch_unwind(|| {
         receive(
@@ -636,8 +650,231 @@ impl PtyControl for HandedOffPty {
     }
 }
 
-/// `wmux com-server`: what COM runs when OpenConsole asks for wmux.
-pub fn com_server_main() -> Result<()> {
+/// tono-console: at most one standby waits; it holds this while it does.
+const STANDBY_MUTEX: &str = r"Local\tono-console-standby";
+/// tono-console: set by `default-host disable` and before an update, so a
+/// waiting standby lets go of the class and the executable at once.
+pub const STOP_EVENT: &str = r"Local\tono-console-stop";
+/// How often a standby looks at the stop event.
+const STANDBY_POLL: Duration = Duration::from_secs(1);
+/// How often a standby checks that it is still the registered server.
+const STANDBY_CHECK_EVERY: u32 = 60;
+
+use crate::default_host::wide;
+
+/// How long a leaving server waits for handoff calls already in progress.
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether this process runs elevated. An elevated standby would hold the
+/// standby name where ordinary consoles cannot use it, and an elevated
+/// server should not host ordinary programs' consoles.
+fn is_elevated() -> bool {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+/// The standby mutex, owned by this thread, or `None` when another standby
+/// has it. An abandoned mutex (its standby was killed) counts as owned.
+fn take_standby_mutex() -> Option<OwnedHandle> {
+    take_named_mutex(STANDBY_MUTEX)
+}
+
+fn take_named_mutex(name: &str) -> Option<OwnedHandle> {
+    use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+    match unsafe { WaitForSingleObject(raw(&handle), 0) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Some(handle),
+        _ => None,
+    }
+}
+
+fn release_standby_mutex(mutex: OwnedHandle) {
+    unsafe {
+        windows_sys::Win32::System::Threading::ReleaseMutex(raw(&mutex));
+    }
+}
+
+/// The stop event, created if nobody holds it yet.
+pub fn stop_event() -> Option<OwnedHandle> {
+    named_event(STOP_EVENT)
+}
+
+fn named_event(name: &str) -> Option<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide(name).as_ptr()) };
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
+}
+
+fn is_set(event: &OwnedHandle) -> bool {
+    unsafe { WaitForSingleObject(raw(event), 0) == 0 }
+}
+
+/// Tells every waiting standby to leave.
+pub fn stop_standbys() {
+    if let Some(event) = stop_event() {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(raw(&event));
+        }
+        // Give them the moment they need to see it before the handle goes.
+        std::thread::sleep(STANDBY_POLL + Duration::from_millis(200));
+    }
+}
+
+/// Clears a stop left over from an earlier `disable`.
+pub fn allow_standbys() {
+    if let Some(event) = stop_event() {
+        unsafe {
+            windows_sys::Win32::System::Threading::ResetEvent(raw(&event));
+        }
+    }
+}
+
+/// Starts the next standby from the executable Windows has registered.
+///
+/// Only a server COM started calls this, so the standby gets COM's clean
+/// start: the user's own environment, no caller's job, not elevated. It is
+/// never started from `default-host enable`, whose shell may be elevated,
+/// inside an agent's job, or carry a test's environment; every later standby
+/// would inherit that. The first console after `enable` or a logon therefore
+/// starts cold.
+///
+/// `CreateProcessW` with no handle inheritance, not `std::process::Command`:
+/// Command always inherits every inheritable handle, so a standby could hold
+/// somebody's output pipe open and make them wait forever.
+fn spawn_standby() {
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    if is_elevated() || !default_host::is_enabled() {
+        return;
+    }
+    if stop_event().is_some_and(|e| is_set(&e)) {
+        return;
+    }
+    let Some(exe) = registered_exe() else {
+        return;
+    };
+    let dir = exe.parent().map(|d| wide(&d.display().to_string()));
+    let exe_w = wide(&exe.display().to_string());
+    let mut command = wide(&format!("\"{}\" com-server --standby", exe.display()));
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // Leave any job this server is in; when a job forbids that, start no
+    // standby rather than one that dies with the job, taking the consoles
+    // it would host with it. COM then starts the next server cold.
+    let ok = unsafe {
+        CreateProcessW(
+            exe_w.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
+            std::ptr::null(),
+            dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            &startup,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        server::log(&format!(
+            "no standby started: {}",
+            std::io::Error::last_os_error()
+        ));
+        return;
+    }
+    unsafe {
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+}
+
+/// The executable `LocalServer32` names, resolved to its real path.
+fn registered_exe() -> Option<std::path::PathBuf> {
+    let command = default_host::registered_server()?;
+    let path = command.trim().trim_start_matches('"');
+    let path = path.split('"').next()?.trim();
+    std::fs::canonicalize(path).ok()
+}
+
+/// Whether this process runs the executable Windows would start now. A
+/// binary moved aside by an update, or a different install, no longer is.
+fn still_registered() -> bool {
+    let Ok(me) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    default_host::is_enabled() && registered_exe().is_some_and(|r| r == me)
+}
+
+/// A standby waits until a handoff arrives, or until it is told to leave.
+fn wait_as_standby(
+    rx: &mpsc::Receiver<Received>,
+    stop: Option<&OwnedHandle>,
+    still_wanted: impl Fn() -> bool,
+) -> Option<Received> {
+    let mut polls = 0u64;
+    loop {
+        match rx.recv_timeout(STANDBY_POLL) {
+            Ok(received) => return Some(received),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if stop.is_some_and(is_set) {
+            server::log("standby told to stop");
+            return None;
+        }
+        polls += 1;
+        if polls % STANDBY_CHECK_EVERY as u64 == 0 && !still_wanted() {
+            server::log("standby is no longer the registered server");
+            return None;
+        }
+    }
+}
+
+/// `tono-console com-server`: what COM runs when OpenConsole asks for us,
+/// and, with `standby`, the process that waits ready for the next console.
+pub fn com_server_main(standby: bool) -> Result<()> {
+    let stop = stop_event();
+    let mutex = if standby {
+        // A standby that is not wanted leaves before it takes anything.
+        if is_elevated() || stop.as_ref().is_some_and(is_set) || !still_registered() {
+            return Ok(());
+        }
+        match take_standby_mutex() {
+            Some(m) => Some(m),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     let (tx, rx) = mpsc::channel();
     *RECEIVED.lock().unwrap() = Some(tx);
 
@@ -658,19 +895,50 @@ pub fn com_server_main() -> Result<()> {
     if hr < 0 {
         bail!("CoRegisterClassObject failed: 0x{:08x}", hr as u32);
     }
-    server::log("com-server waiting for a handoff");
+    server::log(if standby {
+        "standby waiting for a handoff"
+    } else {
+        "com-server waiting for a handoff"
+    });
 
-    let received = rx.recv_timeout(HANDOFF_TIMEOUT);
+    let mut received = if standby {
+        wait_as_standby(&rx, stop.as_ref(), still_registered)
+    } else {
+        rx.recv_timeout(HANDOFF_TIMEOUT).ok()
+    };
     unsafe {
         CoRevokeClassObject(cookie);
     }
+    if received.is_none() {
+        // A handoff may already be in progress, or accepted between the last
+        // look and the revoke. Let calls in progress finish, close the door,
+        // then take anything that got in, so no accepted console is left
+        // without a host.
+        let deadline = std::time::Instant::now() + IN_FLIGHT_WAIT;
+        while IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        RECEIVED.lock().unwrap().take();
+        received = rx.try_recv().ok();
+    }
+    if let Some(mutex) = mutex {
+        release_standby_mutex(mutex);
+    }
+    if received.is_some() {
+        // Off the console's path: the next standby starts while this one
+        // gets on with the console it took.
+        std::thread::spawn(spawn_standby);
+    }
     match received {
-        Ok(Received::Session(handoff)) => host(*handoff),
-        Ok(Received::Relayed) => {
+        Some(Received::Session(handoff)) => host(*handoff),
+        Some(Received::Relayed) => {
             std::thread::sleep(RELAY_REPLY_GRACE);
             Ok(())
         }
-        Err(_) => bail!("no handoff arrived within {HANDOFF_TIMEOUT:?}"),
+        None if standby => Ok(()),
+        None => bail!("no handoff arrived within {HANDOFF_TIMEOUT:?}"),
     }
 }
 
@@ -835,5 +1103,67 @@ mod tests {
         let program = r"C:\Windows\System32\cmd.exe";
         assert!(is_wmux(viewer));
         assert!(!is_wmux(program));
+    }
+
+    fn unique(name: &str) -> String {
+        format!(r"Local\tono-console-test-{name}-{}", std::process::id())
+    }
+
+    #[test]
+    fn a_killed_standbys_mutex_can_be_taken_again() {
+        let name = unique("abandoned");
+        let held = name.clone();
+        // The owning thread ends without releasing: the mutex is abandoned.
+        let handle = std::thread::spawn(move || take_named_mutex(&held).unwrap())
+            .join()
+            .unwrap();
+        assert!(take_named_mutex(&name).is_some());
+        drop(handle);
+    }
+
+    #[test]
+    fn only_one_standby_holds_the_mutex() {
+        let name = unique("held");
+        let (taken_tx, taken_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let held = name.clone();
+        let owner = std::thread::spawn(move || {
+            let mutex = take_named_mutex(&held).unwrap();
+            taken_tx.send(()).unwrap();
+            let _ = done_rx.recv();
+            release_standby_mutex(mutex);
+        });
+        taken_rx.recv().unwrap();
+        assert!(take_named_mutex(&name).is_none());
+        done_tx.send(()).unwrap();
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn a_standby_leaves_when_the_stop_event_is_set() {
+        let event = named_event(&unique("stop")).unwrap();
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(raw(&event));
+        }
+        let (_tx, rx) = mpsc::channel::<Received>();
+        assert!(wait_as_standby(&rx, Some(&event), || true).is_none());
+    }
+
+    #[test]
+    fn a_standby_returns_the_handoff_it_receives() {
+        let event = named_event(&unique("recv")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Received::Relayed).unwrap();
+        assert!(matches!(
+            wait_as_standby(&rx, Some(&event), || true),
+            Some(Received::Relayed)
+        ));
+    }
+
+    #[test]
+    fn a_standby_leaves_when_nobody_can_send_any_more() {
+        let (tx, rx) = mpsc::channel::<Received>();
+        drop(tx);
+        assert!(wait_as_standby(&rx, None, || true).is_none());
     }
 }

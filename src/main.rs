@@ -402,7 +402,11 @@ fn run() -> Result<()> {
             )
         }
         Command::History { id, limit } => cmd_history(id.as_deref(), limit),
-        Command::ComServer { .. } => wmux::handoff::com_server_main(),
+        // `--standby` is read from the raw arguments: COM's own `-Embedding`
+        // lands in the same trailing list.
+        Command::ComServer { _ignored } => {
+            wmux::handoff::com_server_main(_ignored.iter().any(|a| a == "--standby"))
+        }
         Command::ConsoleHost {
             cols,
             rows,

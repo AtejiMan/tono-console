@@ -74,6 +74,9 @@ pub fn start_event(
         "decision": decision,
         "reason": reason,
         "pid": origin.pid,
+        // The tono-console process that received the console: a standby's
+        // pid shows the warm path was used.
+        "server_pid": std::process::id(),
         "image": origin.image,
         "command_line": origin.command_line,
         "parent_pid": origin.parent_pid,

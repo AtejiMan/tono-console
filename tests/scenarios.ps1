@@ -49,19 +49,44 @@ function Last-End($pid_) {
     [pscustomobject]@{ start = $start; end = ($lines | Where-Object { $_.event -eq 'end' -and $_.id -eq $start.id } | Select-Object -Last 1) }
 }
 $consoleClass = 'ConsoleWindowClass|CASCADIA_HOSTING_WINDOW_CLASS|PseudoConsoleWindow'
+function Standbys { @(Get-CimInstance Win32_Process -Filter "Name='tono-console.exe'" | Where-Object { $_.CommandLine -match '--standby' }) }
+function Measure-Start($n) {
+    $times = 1..$n | ForEach-Object {
+        Start-Sleep -Milliseconds 300   # let a standby get ready, as between real commands
+        $sw = [Diagnostics.Stopwatch]::StartNew(); (Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -PassThru).WaitForExit(30000) | Out-Null; $sw.ElapsedMilliseconds
+    } | Sort-Object
+    [pscustomobject]@{ median = $times[[int]($n / 2)]; max = $times[-1] }
+}
+# Baseline before enabling: these 10 consoles are visible conhost windows on purpose.
+$baseline = Measure-Start 10
 [WinWatch]::Start()
 try {
     & $exe default-host enable | Out-Null
+    Start-Sleep 2
+    [void][WinWatch]::Take()
+
+    # S15 enable starts no standby from this shell; the first console's server does
+    $none = (Standbys).Count
+    (Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -PassThru).WaitForExit(30000) | Out-Null; Start-Sleep 2
+    $sb = Standbys
+    Report 'S15 first console starts the one standby' ($none -eq 0 -and $sb.Count -eq 1) "after enable=$none after first console=$($sb.Count)"
+
+    # G-S1 the waiting standby, not a new process, takes the next console
+    $first = $sb | Select-Object -First 1
+    $p = Start-Process cmd.exe -ArgumentList '/c', 'ping -n 3 127.0.0.1 >nul' -PassThru
+    $p.WaitForExit(30000) | Out-Null; Start-Sleep 1
+    $h = Last-End $p.Id
+    Report 'G-S1 standby takes the console' ($h.start.server_pid -eq $first.ProcessId) "server_pid=$($h.start.server_pid) standby=$($first.ProcessId)"
     [void][WinWatch]::Take()
 
     # S1 agent-style launch
-    $p = Start-Process cmd.exe -ArgumentList '/c', 'echo s1-out & exit 7' -PassThru; $p.WaitForExit(); Start-Sleep 1
+    $p = Start-Process cmd.exe -ArgumentList '/c', 'echo s1-out & exit 7' -PassThru; $p.WaitForExit(30000) | Out-Null; Start-Sleep 1
     $w = Windows-Of $consoleClass; $h = Last-End $p.Id
     Report 'S1 agent launch hidden' ($w.Count -eq 0 -and $h.end.exit_code -eq 7 -and (Get-Content $h.end.output_file -Raw) -match 's1-out') "windows=$($w -join ';') exit=$($h.end.exit_code) decision=$($h.start.decision) parent=$($h.start.parent_image)"
 
     # S2 parent exits at once, child keeps the console
     $f = Join-Path $tmp 's2.txt'
-    $p = Start-Process cmd.exe -ArgumentList '/c', "start /b cmd /c `"ping -n 4 127.0.0.1 >nul & echo child-done> $f`"" -PassThru; $p.WaitForExit(); Start-Sleep 6
+    $p = Start-Process cmd.exe -ArgumentList '/c', "start /b cmd /c `"ping -n 4 127.0.0.1 >nul & echo child-done> $f`"" -PassThru; $p.WaitForExit(30000) | Out-Null; Start-Sleep 6
     $w = Windows-Of $consoleClass; $h = Last-End $p.Id
     Report 'S2 child outlives parent' ((Test-Path $f) -and $w.Count -eq 0 -and $h.end.duration_ms -gt 2500) "file=$(Test-Path $f) windows=$($w.Count) duration_ms=$($h.end.duration_ms) exit=$($h.end.exit_code)"
 
@@ -82,7 +107,7 @@ try {
     Report 'S4 input wait answerable' ([bool]$running -and $got -eq 'got hello') "listed=$([bool]$running) file='$got'"
 
     # S5 PowerShell that hides itself
-    $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-WindowStyle', 'Hidden', '-Command', 'Write-Output s5; exit 9' -PassThru; $p.WaitForExit(); Start-Sleep 1
+    $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-WindowStyle', 'Hidden', '-Command', 'Write-Output s5; exit 9' -PassThru; $p.WaitForExit(30000) | Out-Null; Start-Sleep 1
     $w = Windows-Of $consoleClass; $h = Last-End $p.Id
     Report 'S5 powershell -WindowStyle Hidden' ($w.Count -eq 0 -and $h.end.exit_code -eq 9) "windows=$($w.Count) exit=$($h.end.exit_code)"
 
@@ -99,12 +124,16 @@ try {
     $w = Windows-Of $consoleClass
     Report 'S7 twenty concurrent' (@($codes | Where-Object { $_ -eq 3 }).Count -eq 20 -and $w.Count -eq 0) "exit3=$(@($codes | Where-Object { $_ -eq 3 }).Count)/20 windows=$($w.Count)"
 
-    # S8 start cost
-    $sw = [Diagnostics.Stopwatch]::StartNew(); 1..20 | ForEach-Object { (Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -PassThru).WaitForExit() }
-    Report 'S8 start cost' $true "avg $([math]::Round($sw.ElapsedMilliseconds / 20)) ms per console (conhost baseline measured 97 ms)"
+    # S16 the burst leaves exactly one standby
+    Start-Sleep 2
+    Report 'S16 one standby after 20 at once' ((Standbys).Count -eq 1) "standbys=$((Standbys).Count)"
+
+    # S8 start cost, standby warm, against the conhost baseline of this run
+    $warm = Measure-Start 20
+    Report 'S8 start cost' ($warm.median -le $baseline.median) "hidden median $($warm.median) ms (max $($warm.max)) vs conhost median $($baseline.median) ms (max $($baseline.max))"
 
     # S9 Korean output
-    $p = Start-Process cmd.exe -ArgumentList '/c', 'chcp 65001 >nul & echo 한글출력' -PassThru; $p.WaitForExit(); Start-Sleep 1; $h = Last-End $p.Id
+    $p = Start-Process cmd.exe -ArgumentList '/c', 'chcp 65001 >nul & echo 한글출력' -PassThru; $p.WaitForExit(30000) | Out-Null; Start-Sleep 1; $h = Last-End $p.Id
     $txt = [IO.File]::ReadAllText($h.end.output_file, [Text.Encoding]::UTF8)
     Report 'S9 Korean output saved' ($txt -match '한글출력') "found=$($txt -match '한글출력')"
 
@@ -117,6 +146,7 @@ try {
     Report 'S10 kill ends the whole console' ($gone -and $h.end -and $ping -eq 0) "exited=$gone end-recorded=$([bool]$h.end) children-left=$ping"
 
     # S11 server cannot start: Windows falls back to a console window and the program still runs
+    Standbys | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; Start-Sleep 1
     Rename-Item $exe "$exe.off"
     try {
         $p = Start-Process cmd.exe -ArgumentList '/c', 'ping -n 2 127.0.0.1 >nul & exit 5' -PassThru; $ok = $p.WaitForExit(60000)
@@ -124,9 +154,36 @@ try {
         Report 'S11 fallback when server missing' ($ok -and $p.ExitCode -eq 5) "finished=$ok exit=$($p.ExitCode) windows=$($w.Count) (a visible window is the expected fallback)"
     } finally { Rename-Item "$exe.off" $exe }
 
+    # S19 a killed standby: the next console still works and a standby comes back
+    (Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -PassThru).WaitForExit(30000) | Out-Null; Start-Sleep 2
+    $had = (Standbys).Count
+    Standbys | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    $p = Start-Process cmd.exe -ArgumentList '/c', 'exit 4' -PassThru; $ok = $p.WaitForExit(30000); Start-Sleep 2
+    $w = Windows-Of $consoleClass
+    Report 'S19 standby killed' ($had -eq 1 -and $ok -and $p.ExitCode -eq 4 -and $w.Count -eq 0 -and (Standbys).Count -eq 1) "killed=$had exit=$($p.ExitCode) windows=$($w.Count) standbys=$((Standbys).Count)"
+
+    # S12 only the standby is left once every console ended
     Start-Sleep 2
     $left = @(Get-Process tono-console -ErrorAction SilentlyContinue).Count
-    Report 'S12 no servers left behind' ($left -eq 0) "tono-console processes=$left"
+    Report 'S12 nothing but the standby left' ($left -eq 1) "tono-console processes=$left"
+
+    # S18 disable then enable again while something keeps the stop event alive:
+    # enable must clear it, or no standby would ever start again
+    $keep = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, 'Local\tono-console-stop')
+    try {
+        & $exe default-host disable | Out-Null
+        $stale = $keep.WaitOne(0)
+        & $exe default-host enable | Out-Null
+        (Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -PassThru).WaitForExit(30000) | Out-Null; Start-Sleep 2
+        Report 'S18 re-enable clears a stale stop' ($stale -and (Standbys).Count -eq 1) "stop was set=$stale standbys=$((Standbys).Count)"
+    } finally { $keep.Dispose() }
+
+    # S17 disable ends the standby within 5 s
+    & $exe default-host disable | Out-Null
+    $deadline = (Get-Date).AddSeconds(5); while ((Get-Date) -lt $deadline -and @(Get-Process tono-console -ErrorAction SilentlyContinue).Count) { Start-Sleep -Milliseconds 200 }
+    $left = @(Get-Process tono-console -ErrorAction SilentlyContinue).Count
+    Report 'S17 disable leaves nothing running' ($left -eq 0) "tono-console processes=$left"
+    & $exe default-host enable | Out-Null
 
     # S13 someone changed the terminal meanwhile; disable only undoes what is still ours
     Set-ItemProperty $key DelegationTerminal $before.DelegationTerminal

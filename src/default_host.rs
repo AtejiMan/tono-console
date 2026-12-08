@@ -76,7 +76,7 @@ fn class_key(clsid: &GUID) -> String {
     format!(r"Software\Classes\CLSID\{}", guid_string(clsid))
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -265,6 +265,14 @@ pub fn previous_terminal() -> Option<GUID> {
     get_guid(STATE_KEY, PREVIOUS_TERMINAL)
 }
 
+/// tono-console: the command line COM runs for our class.
+pub fn registered_server() -> Option<String> {
+    get_string(
+        &format!(r"{}\LocalServer32", class_key(&WMUX_TERMINAL_CLSID)),
+        None,
+    )
+}
+
 /// The wmux.exe COM should start: the one running `enable`.
 ///
 /// When that is winget's copy, register winget's link instead, because the
@@ -283,7 +291,7 @@ fn stable_wmux_exe() -> Result<PathBuf> {
                 .join("Microsoft")
                 .join("WinGet")
                 .join("Links")
-                .join("wmux.exe");
+                .join("tono-console.exe");
             if link.is_file() {
                 return Ok(link);
             }
@@ -348,12 +356,17 @@ pub fn enable(visible: bool) -> Result<()> {
         return Err(e);
     }
 
+    // tono-console: clear a stop left by an earlier disable. The first
+    // standby is started by the first console's server, not from this shell
+    // (see handoff::spawn_standby).
+    crate::handoff::allow_standbys();
+
     println!(
-        "wmux is now the default terminal{}.",
+        "tono-console is now the default terminal{}.",
         if visible {
             ", showing each program through the previous one"
         } else {
-            "; console programs run invisibly"
+            "; consoles not opened from Explorer run hidden"
         }
     );
     println!(
@@ -361,13 +374,12 @@ pub fn enable(visible: bool) -> Result<()> {
         package.name,
         dir.display()
     );
-    println!(
-        "List them with `wmux ls`; a program that fails stays there until you attach or kill it."
-    );
+    println!("Running ones: `tono-console ls`; every run: `tono-console history`.");
     Ok(())
 }
 
 pub fn disable() -> Result<()> {
+    crate::handoff::stop_standbys();
     disable_quietly()?;
     println!("tono-console is no longer the default terminal; the previous setting is restored.");
     Ok(())
