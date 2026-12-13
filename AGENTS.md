@@ -8,6 +8,7 @@ Lightweight, and no compatibility regressions in ordinary cmd/PowerShell use.
 - **Base code:** a copy of wmux 0.6.1 ([NOTICE.md](NOTICE.md)). The first commit is the unchanged copy; `git diff 1bd7796`
   shows what we changed. wmux's own notes ([docs/wmux-CLAUDE.md](docs/wmux-CLAUDE.md)) still describe the module layout
   and the test commands.
+- **Repository:** `AtejiMan/tono-console` (public). Commit with the GitHub noreply address, never a personal email.
 - **Issues:** this repository's GitHub Issues.
 - **Language:** Rust. Distribution to other computers is a pinned release binary (tono-home `agents/releases.json`),
   so other computers need no Rust toolchain.
