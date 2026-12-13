@@ -5,7 +5,7 @@ console stays inspectable on demand (running now, history, who launched it, star
 Lightweight, and no compatibility regressions in ordinary cmd/PowerShell use.
 
 - **Plan and decisions:** [docs/plan.md](docs/plan.md). Gate results are recorded there.
-- **Base code:** a copy of wmux 0.6.1 ([NOTICE.md](NOTICE.md)). The first commit is the unchanged copy; `git diff 178901f`
+- **Base code:** a copy of wmux 0.6.1 ([NOTICE.md](NOTICE.md)). The first commit is the unchanged copy; `git diff 1bd7796`
   shows what we changed. wmux's own notes ([docs/wmux-CLAUDE.md](docs/wmux-CLAUDE.md)) still describe the module layout
   and the test commands.
 - **Issues:** this repository's GitHub Issues.
